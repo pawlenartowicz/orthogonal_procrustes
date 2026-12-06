@@ -1,14 +1,17 @@
 //! Bit-parity tripwire — guards against faer-side numerical drift.
 //!
 //! These tests pin the exact `f64` bit pattern of every continuous output for
-//! a deterministic input pair, captured under `faer = 0.24.0` on
-//! `x86_64-unknown-linux-gnu`. A failure on a Dependabot PR that bumps faer
-//! is the signal that faer's SVD / arithmetic changed even sub-ULP, and means
-//! procrustes needs a major version bump (numerical contract changed) — even
-//! when the approximate-tolerance tests in `scipy_parity.rs` still pass.
+//! a deterministic input pair, last checked under `faer = 0.24.4` on an
+//! `x86_64-unknown-linux-gnu` host with AVX2 and FMA. A failure on a Dependabot
+//! PR that bumps faer is the signal that faer's SVD / arithmetic changed even
+//! sub-ULP — even when the approximate-tolerance tests in `scipy_parity.rs`
+//! still pass. Moved pins are re-pinned with a provenance line and noted in
+//! `CHANGELOG.md`; they do not by themselves force a version bump.
 //!
-//! Gated to `x86_64` because IEEE 754 ops are bit-exact across `x86_64` hosts
-//! but can drift on other architectures (ARM FMA pairing, BLAS backends).
+//! The pins hold only on hosts whose CPU takes the same faer kernels: faer picks
+//! its SIMD path (AVX-512, AVX2+FMA, or a plain fallback) at runtime, and the
+//! orthogonal pins fail by one ULP on a CPU without AVX2 (checked under
+//! `qemu-x86_64 -cpu qemu64`). Gated to `x86_64`; other architectures drift too.
 //!
 //! Regeneration recipe: temporarily replace each `assert_eq!(x.to_bits(), …)`
 //! with `eprintln!("{:#018x}", x.to_bits());`, run
@@ -43,7 +46,6 @@ fn bit_parity_orthogonal() {
 
     let aln = orthogonal(a.as_ref(), reference.as_ref(), false).unwrap();
 
-    // Captured under faer 0.24.0, x86_64-linux.
     let expected_r_bits: [[u64; 3]; 3] = [
         [
             0x3fed_d80e_dab6_55b2,
@@ -62,7 +64,9 @@ fn bit_parity_orthogonal() {
         ],
     ];
     let expected_scale_bits: u64 = 0x4028_06c6_8d18_029f;
-    let expected_residual_bits: u64 = 0x3ffb_d240_55c6_9dfa;
+    // Re-pinned 2026-11-19 (faer 0.24.4): residual now summed directly instead of
+    // ‖a‖² + ‖ref‖² − 2·⟨·⟩; the old value carried that formula's cancellation error.
+    let expected_residual_bits: u64 = 0x3ffb_d240_55c6_9df7;
 
     for i in 0..3 {
         for j in 0..3 {
@@ -118,7 +122,9 @@ fn bit_parity_signed_permutation() {
     assert_eq!(aln.signs, vec![-1.0_f64, 1.0, 1.0]);
 
     // Continuous output — pinned bit-exact.
-    let expected_residual_bits: u64 = 0x3fc0_1059_f2e3_38c4;
+    // Re-pinned 2026-11-19 (faer 0.24.4): residual now summed directly instead of
+    // ‖a‖² + ‖ref‖² − 2·⟨·⟩; the old value carried that formula's cancellation error.
+    let expected_residual_bits: u64 = 0x3fc0_1059_f2e3_382e;
     assert_eq!(
         aln.residual_frobenius.to_bits(),
         expected_residual_bits,
@@ -192,7 +198,9 @@ fn bit_parity_signed_permutation_jv_path() {
         aln.signs,
         vec![1.0_f64, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
     );
-    let expected_residual_bits: u64 = 0x3fce_a89a_5bab_157c;
+    // Re-pinned 2026-11-19 (faer 0.24.4): residual now summed directly instead of
+    // ‖a‖² + ‖ref‖² − 2·⟨·⟩; the old value carried that formula's cancellation error.
+    let expected_residual_bits: u64 = 0x3fce_a89a_5baa_a2ed;
     assert_eq!(
         aln.residual_frobenius.to_bits(),
         expected_residual_bits,

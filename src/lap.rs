@@ -23,7 +23,8 @@
 /// # Invariants (caller-enforced)
 /// - `dot.len() == k * k`
 /// - `k > 0`
-/// - all entries finite (caller validates inputs upstream)
+/// - entries are finite when the caller passed `check_finite = true`; with
+///   `false`, NaN may arrive and the returned assignment is arbitrary (no panic)
 ///
 /// Errors are not returned: violations are programmer errors; debug builds
 /// trip a `debug_assert!`. The JV core itself never fails on a valid square
@@ -289,6 +290,7 @@ fn find_path_dense(
 // Ported from scan_dense in lapjv-rust.
 #[allow(clippy::many_single_char_names)]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::float_cmp)] // exact tie test, see the comment at the comparison
 fn scan_dense(
     cost: &[f64],
     k: usize,
@@ -318,7 +320,9 @@ fn scan_dense(
             if cred_ij < d[j2] {
                 d[j2] = cred_ij;
                 pred[j2] = i;
-                if (cred_ij - mind).abs() < f64::EPSILON {
+                // Exact tie, as in `find_dense`: costs are in the data's units, so an
+                // absolute epsilon would merge distinct costs on small-scale inputs.
+                if cred_ij == mind {
                     if in_col[j2] == usize::MAX {
                         return Some(j2);
                     }

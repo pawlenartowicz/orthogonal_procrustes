@@ -39,10 +39,8 @@ Minimum Supported Rust Version is `1.85`. Bumping it requires:
 
 ## faer policy
 
-`faer` is caret-pinned (`"0.24"`, i.e. `>=0.24.0, <0.25.0`). Any faer
-minor bump (`0.24 → 0.25`) is a procrustes major bump — see the README
-"faer coupling" section. Do not loosen the bound in a PR without prior
-discussion.
+`faer` is caret-pinned (`"0.24"`, i.e. `>=0.24.0, <0.25.0`). Do not loosen
+the bound in a PR without prior discussion.
 
 ## Numerical tolerance convention
 
@@ -52,12 +50,12 @@ discussion.
 
 ## Regenerating SciPy reference values
 
-Each fixture in `tests/scipy_parity.rs` carries a Python regeneration recipe
-in a `/* … */` comment immediately above the test function. To regenerate:
-copy the recipe into a `python3` shell with `scipy ≥ 1.10` and `numpy ≥ 1.20`,
-run, and paste the printed `R` and `scale` values back into the test
-(reformatting to Rust array literals with explicit underscores per
-`rustfmt`).
+Each fixture in `tests/scipy_parity.rs` and `tests/gpa_parity.rs` carries a
+Python regeneration recipe in a `/* … */` comment above the test functions.
+To regenerate: copy the recipe into a `python3` shell with `scipy ≥ 1.10` and
+`numpy ≥ 1.20` (plus `qc-procrustes` for `gpa_parity.rs`), run, and paste the
+printed values back into the test as Rust literals with `_` digit separators
+(clippy `unreadable_literal`).
 
 ## What's intentionally out of scope
 

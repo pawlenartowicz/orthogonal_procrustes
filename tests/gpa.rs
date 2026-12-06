@@ -447,6 +447,25 @@ fn weights_nan_entry_returns_invalid_options() {
 }
 
 #[test]
+fn overflowing_input_returns_svd_failed() {
+    // Entries of 1e200 overflow matrixᵀ · consensus in the inner SVD step.
+    let a = Mat::<f64>::from_fn(3, 2, |i, j| if i == j { 1e200 } else { 0.0 });
+    let mats = [a.as_ref(), a.as_ref()];
+    for inner in [InnerAligner::Orthogonal, InnerAligner::RotationOnly] {
+        assert!(matches!(
+            generalized(
+                &mats,
+                GpaOptions {
+                    inner,
+                    ..Default::default()
+                }
+            ),
+            Err(ProcrustesError::SvdFailed)
+        ));
+    }
+}
+
+#[test]
 #[allow(clippy::cast_precision_loss)]
 fn procrustes_form_with_zero_matrix_returns_invalid_options() {
     let a = Mat::<f64>::zeros(3, 2);
@@ -462,4 +481,27 @@ fn procrustes_form_with_zero_matrix_returns_invalid_options() {
         ),
         Err(ProcrustesError::InvalidOptions(_))
     ));
+}
+
+#[test]
+fn large_magnitude_inputs_converge() {
+    // The converged drift is round-off of order eps·‖M‖_F; at a scale of 1e8 that
+    // sits far above an absolute 1e-10, so convergence must be judged relative to ‖M‖.
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
+    let base = random_mat(20, 3, &mut rng);
+    let mats: Vec<Mat<f64>> = (0..5)
+        .map(|_| {
+            let noise = random_mat(20, 3, &mut rng);
+            Mat::<f64>::from_fn(20, 3, |i, j| 1e8 * (base[(i, j)] + 0.01 * noise[(i, j)]))
+        })
+        .collect();
+    let refs: Vec<MatRef<'_, f64>> = mats.iter().map(Mat::as_ref).collect();
+    let aln = generalized(&refs, GpaOptions::default()).unwrap();
+    assert!(
+        aln.converged,
+        "n_iters {} drift {}",
+        aln.n_iters, aln.final_drift
+    );
+    assert!(aln.n_iters < 100);
 }

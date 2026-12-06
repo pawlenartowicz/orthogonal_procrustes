@@ -2,8 +2,7 @@
 //!
 //! Sweep covers `K ∈ {2, 3, 4, 6, 10, 16}` so the `signed_permutation` bench
 //! exercises both the brute-force path (`K ≤ BRUTE_FORCE_CUTOFF`, currently 3)
-//! and the Jonker-Volgenant path (`K > BRUTE_FORCE_CUTOFF`). `M = 32` matches
-//! the bit-parity test fixtures.
+//! and the Jonker-Volgenant path (`K > BRUTE_FORCE_CUTOFF`), at `M = 32`.
 //!
 //! Run all benches:
 //! ```text

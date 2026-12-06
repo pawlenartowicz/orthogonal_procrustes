@@ -2,7 +2,7 @@
 
 use faer::MatRef;
 
-use crate::{is_all_finite, ProcrustesError};
+use crate::{check_pair, ProcrustesError};
 
 /// Result of [`sign_align`].
 ///
@@ -59,64 +59,59 @@ pub fn sign_align(
     reference: MatRef<'_, f64>,
     check_finite: bool,
 ) -> Result<SignAlignment, ProcrustesError> {
-    let (a_rows, a_cols) = (a.nrows(), a.ncols());
-    let (ref_rows, ref_cols) = (reference.nrows(), reference.ncols());
-
-    if a_rows != ref_rows || a_cols != ref_cols {
-        return Err(ProcrustesError::DimensionMismatch {
-            a_rows,
-            a_cols,
-            ref_rows,
-            ref_cols,
-        });
-    }
-    if a_rows == 0 || a_cols == 0 {
-        return Err(ProcrustesError::EmptyInput);
-    }
-    if check_finite && (!is_all_finite(a) || !is_all_finite(reference)) {
-        return Err(ProcrustesError::NonFinite);
-    }
-
-    let m = a_rows;
-    let k = a_cols;
+    check_pair(a, reference, check_finite)?;
+    let (m, k) = (a.nrows(), a.ncols());
 
     let mut signs = Vec::with_capacity(k);
     let mut residual_sq = 0.0;
     for col in 0..k {
         let mut dot = 0.0;
-        let mut a_norm_sq = 0.0;
-        let mut ref_norm_sq = 0.0;
         for row in 0..m {
-            let av = a[(row, col)];
-            let rv = reference[(row, col)];
-            dot += av * rv;
-            a_norm_sq += av * av;
-            ref_norm_sq += rv * rv;
+            dot += a[(row, col)] * reference[(row, col)];
         }
         // Tie-breaking: dot exactly 0.0 → +1.0 (documented).
         let s = if dot >= 0.0 { 1.0_f64 } else { -1.0_f64 };
         signs.push(s);
-        // ‖a·diag(s) − ref‖² per column = ‖a‖² − 2·s·dot + ‖ref‖²
-        //                                = ‖a‖² − 2·|dot| + ‖ref‖² (since s·dot = |dot|).
-        residual_sq += a_norm_sq - 2.0 * dot.abs() + ref_norm_sq;
+        // Summed directly, not as ‖a‖² − 2·|dot| + ‖ref‖², which cancels to a
+        // sqrt(eps)·‖a‖ floor on a near-exact fit.
+        for row in 0..m {
+            let diff = s * a[(row, col)] - reference[(row, col)];
+            residual_sq += diff * diff;
+        }
     }
 
     Ok(SignAlignment {
         signs,
-        residual_frobenius: residual_sq.max(0.0).sqrt(),
+        residual_frobenius: residual_sq.sqrt(),
     })
 }
 
 const BRUTE_FORCE_CUTOFF: usize = 3;
 
+/// Row-major `K×K` buffer with `dot[i*k + j] = ⟨a[:, i], reference[:, j]⟩`.
+fn dot_matrix(a: MatRef<'_, f64>, reference: MatRef<'_, f64>) -> Vec<f64> {
+    let (m, k) = (a.nrows(), a.ncols());
+    let mut dot = vec![0.0_f64; k * k];
+    for i in 0..k {
+        for j in 0..k {
+            let mut s = 0.0;
+            for r in 0..m {
+                s += a[(r, i)] * reference[(r, j)];
+            }
+            dot[i * k + j] = s;
+        }
+    }
+    dot
+}
+
 /// Brute-force max-|dot| assignment by `K!` permutation enumeration.
 ///
 /// Returns `assigned` where `assigned[k]` = source-column-of-`a` mapped to
 /// column `k` of `reference`. Uses the score form `Σ_k |dot[p[k], k]|`
-/// as the criterion (equivalent to minimising the Frobenius cost but without
-/// needing `nb`/`nr`). Caller derives signs and residual from `assigned`.
-/// Used directly for `K ≤ BRUTE_FORCE_CUTOFF`; exposed `pub(crate)` so the
-/// parity unit test inside this module (Task 3) can call it directly.
+/// as the criterion (equivalent to minimising the Frobenius cost, since the
+/// column norms do not depend on the assignment). Caller derives signs and
+/// residual from `assigned`. Used directly for `K ≤ BRUTE_FORCE_CUTOFF`;
+/// `pub(crate)` so the brute-vs-JV parity unit test can call it directly.
 #[allow(clippy::many_single_char_names)]
 pub(crate) fn brute_force_assign(dot: &[f64], k: usize) -> Vec<usize> {
     // Heap's algorithm, textbook variant: one initial recurse, then n−1
@@ -166,11 +161,14 @@ pub(crate) fn brute_force_assign(dot: &[f64], k: usize) -> Vec<usize> {
 /// # Algorithm
 ///
 /// For `K ≤ 3`: brute-force enumeration of `K!` permutations
-/// (cost-per-cell `nb[p[k]] − 2·|dot[p[k], k]| + nr[k]`, optimal sign per
+/// (cost-per-cell `‖a[:, p[k]]‖² − 2·|dot[p[k], k]| + ‖ref[:, k]‖²`, optimal sign per
 /// permutation closed-form). For `K ≥ 4`: Jonker-Volgenant linear assignment
 /// on `-|aᵀ·reference|`, `O(K³)`. Both paths return the global optimum;
 /// **permutation at exact cost ties is implementation-defined** and may
 /// differ between the two paths.
+///
+/// Checked against `scipy.optimize.linear_sum_assignment` on `-|aᵀ·reference|`
+/// at `K ∈ {4, 6, 10}` in `tests/scipy_parity.rs`.
 ///
 /// # Errors
 /// Same as [`crate::orthogonal`].
@@ -196,52 +194,9 @@ pub fn signed_permutation(
     reference: MatRef<'_, f64>,
     check_finite: bool,
 ) -> Result<SignedPermutationAlignment, ProcrustesError> {
-    let (a_rows, a_cols) = (a.nrows(), a.ncols());
-    let (ref_rows, ref_cols) = (reference.nrows(), reference.ncols());
-
-    if a_rows != ref_rows || a_cols != ref_cols {
-        return Err(ProcrustesError::DimensionMismatch {
-            a_rows,
-            a_cols,
-            ref_rows,
-            ref_cols,
-        });
-    }
-    if a_rows == 0 || a_cols == 0 {
-        return Err(ProcrustesError::EmptyInput);
-    }
-    if check_finite && (!is_all_finite(a) || !is_all_finite(reference)) {
-        return Err(ProcrustesError::NonFinite);
-    }
-
-    let d = a_rows;
-    let k = a_cols;
-
-    // dot[i, j] = ⟨a[:, i], reference[:, j]⟩
-    let mut dot = vec![0.0_f64; k * k];
-    for i in 0..k {
-        for j in 0..k {
-            let mut s = 0.0;
-            for r in 0..d {
-                s += a[(r, i)] * reference[(r, j)];
-            }
-            dot[i * k + j] = s;
-        }
-    }
-
-    // ‖a[:, i]‖² and ‖reference[:, j]‖²
-    let mut nb = vec![0.0_f64; k];
-    let mut nr = vec![0.0_f64; k];
-    for i in 0..k {
-        let mut sb = 0.0;
-        let mut sr = 0.0;
-        for r in 0..d {
-            sb += a[(r, i)] * a[(r, i)];
-            sr += reference[(r, i)] * reference[(r, i)];
-        }
-        nb[i] = sb;
-        nr[i] = sr;
-    }
+    check_pair(a, reference, check_finite)?;
+    let (d, k) = (a.nrows(), a.ncols());
+    let dot = dot_matrix(a, reference);
 
     let assigned = if k <= BRUTE_FORCE_CUTOFF {
         brute_force_assign(&dot, k)
@@ -249,16 +204,20 @@ pub fn signed_permutation(
         crate::lap::solve_max_abs(&dot, k)
     };
 
-    // Compute signs and cost in a single for-loop accumulator (same operand
-    // order and operations as the original closure, preserving bit parity).
+    // Residual summed directly, not as ‖a_p‖² − 2·|dot| + ‖ref_k‖², which
+    // cancels to a sqrt(eps)·‖a‖ floor on a near-exact fit.
     let mut cost = 0.0;
     let mut signs = vec![0.0_f64; k];
     for kk in 0..k {
-        let d_pk = dot[assigned[kk] * k + kk];
-        cost += nb[assigned[kk]] - 2.0 * d_pk.abs() + nr[kk];
-        signs[kk] = if d_pk >= 0.0 { 1.0 } else { -1.0 };
+        let src = assigned[kk];
+        let s = if dot[src * k + kk] >= 0.0 { 1.0 } else { -1.0 };
+        signs[kk] = s;
+        for r in 0..d {
+            let diff = s * a[(r, src)] - reference[(r, kk)];
+            cost += diff * diff;
+        }
     }
-    let residual_frobenius = cost.max(0.0).sqrt();
+    let residual_frobenius = cost.sqrt();
 
     Ok(SignedPermutationAlignment {
         assigned,
@@ -399,11 +358,17 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cast_precision_loss)]
     fn nan_with_check_finite_false_does_not_panic() {
-        let mut a = Mat::<f64>::zeros(3, 2);
-        a[(1, 0)] = f64::NAN;
-        let reference = Mat::<f64>::zeros(3, 2);
-        let _ = signed_permutation(a.as_ref(), reference.as_ref(), false);
+        // K = 2 takes the brute-force path, K = 5 and 10 the JV path. The
+        // assignment is arbitrary; the residual must surface the NaN.
+        for k in [2_usize, 5, 10] {
+            let mut a = Mat::<f64>::from_fn(12, k, |i, j| ((i * k + j) % 7) as f64 - 3.0);
+            a[(1, 0)] = f64::NAN;
+            let reference = Mat::<f64>::from_fn(12, k, |i, j| ((i + 2 * j) % 5) as f64 - 2.0);
+            let out = signed_permutation(a.as_ref(), reference.as_ref(), false).unwrap();
+            assert!(out.residual_frobenius.is_nan(), "K={k}");
+        }
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -418,17 +383,7 @@ mod tests {
                 let reference =
                     Mat::<f64>::from_fn(m, k, |_, _| rand::Rng::gen_range(&mut rng, -1.0..1.0));
 
-                // Replicate the dot-precompute from signed_permutation (same arithmetic, same order).
-                let mut dot = vec![0.0_f64; k * k];
-                for i in 0..k {
-                    for j in 0..k {
-                        let mut s = 0.0;
-                        for r in 0..m {
-                            s += a[(r, i)] * reference[(r, j)];
-                        }
-                        dot[i * k + j] = s;
-                    }
-                }
+                let dot = dot_matrix(a.as_ref(), reference.as_ref());
 
                 let bf_assigned = brute_force_assign(&dot, k);
                 let jv_assigned = crate::lap::solve_max_abs(&dot, k);
@@ -441,6 +396,29 @@ mod tests {
                     (bf_score - jv_score).abs() < 1e-12,
                     "K={k} seed={seed}: bf score {bf_score} vs jv score {jv_score}",
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn assignment_is_scale_invariant() {
+        // Scaling both inputs by 2^-30 scales every dot product by exactly 2^-60, so
+        // the optimal assignment cannot change. Small-scale data must not be judged
+        // by an absolute tie tolerance.
+        use rand::SeedableRng;
+        let tiny = 2.0_f64.powi(-30);
+        for k in [4_usize, 5, 6] {
+            for seed in 0_u64..100 {
+                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+                let a =
+                    Mat::<f64>::from_fn(12, k, |_, _| rand::Rng::gen_range(&mut rng, -1.0..1.0));
+                let r =
+                    Mat::<f64>::from_fn(12, k, |_, _| rand::Rng::gen_range(&mut rng, -1.0..1.0));
+                let a_s = Mat::<f64>::from_fn(12, k, |i, j| a[(i, j)] * tiny);
+                let r_s = Mat::<f64>::from_fn(12, k, |i, j| r[(i, j)] * tiny);
+                let big = signed_permutation(a.as_ref(), r.as_ref(), false).unwrap();
+                let small = signed_permutation(a_s.as_ref(), r_s.as_ref(), false).unwrap();
+                assert_eq!(big.assigned, small.assigned, "K={k} seed={seed}");
             }
         }
     }
@@ -541,20 +519,9 @@ mod tests {
             let reference =
                 Mat::<f64>::from_fn(M, k, |_, _| rand::Rng::gen_range(&mut rng, -1.0..1.0));
 
-            // Precompute dot once per K — both algorithms operate on the
-            // same K×K buffer, so this matches signed_permutation's
-            // dispatch site and isolates the comparison to the assignment
-            // step itself.
-            let mut dot = vec![0.0_f64; k * k];
-            for i in 0..k {
-                for j in 0..k {
-                    let mut s = 0.0;
-                    for r in 0..M {
-                        s += a[(r, i)] * reference[(r, j)];
-                    }
-                    dot[i * k + j] = s;
-                }
-            }
+            // Both algorithms read the same K×K buffer, so the timing
+            // isolates the assignment step.
+            let dot = dot_matrix(a.as_ref(), reference.as_ref());
 
             let bf_us = median_us(iters, || {
                 let _assigned = brute_force_assign(&dot, k);

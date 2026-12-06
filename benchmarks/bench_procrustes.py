@@ -1,8 +1,7 @@
 """Procrustes alignment benchmark — `procrustes` (Rust) vs `scipy`.
 
 Private dev tool; outputs a markdown table and
-``benchmarks/results_procrustes.csv`` so the methods paper can cite a
-reproducible head-to-head.
+``benchmarks/results_procrustes.csv``.
 
 Op coverage:
     orthogonal             : procrustes-rs vs scipy.linalg.orthogonal_procrustes
@@ -15,12 +14,12 @@ Cells are matched to the criterion sweep plus two practitioner shapes:
     M=1024 K=10                         # fMRI-ish (parcels, n_LV)
 
 BLAS is pinned to one thread for both sides (the env block at the top
-must run before numpy is imported). The Rust runner is single-threaded
-by construction (faer with ``Par::Seq`` inside small ops).
+must run before numpy is imported). The Rust runner gets
+``RAYON_NUM_THREADS=1``, because faer's SVD uses its global (rayon)
+parallelism.
 
 Run with any python that has numpy + scipy, e.g.:
-    /home/plenartowicz/Projekty/PLSKit-Project/venv/bin/python \\
-        benchmarks/bench_procrustes.py
+    python3 benchmarks/bench_procrustes.py
 
 The script will (re)build the Rust runner on first invocation; pass
 ``--no-build`` to skip when iterating on the Python side.

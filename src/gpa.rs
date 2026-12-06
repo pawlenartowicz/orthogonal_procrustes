@@ -1,5 +1,8 @@
 //! Generalized Procrustes Analysis (GPA): iterative consensus alignment
 //! of `N` matrices via repeated inner Procrustes calls.
+//!
+//! Reference: Gower, J. C. (1975). Generalized Procrustes analysis.
+//! *Psychometrika*, 40, 33–51.
 
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, MatRef, Par};
@@ -49,8 +52,9 @@ pub struct GpaOptions {
     pub inner: InnerAligner,
     /// Initial consensus seed. Default [`GpaInit::FirstMatrix`].
     pub init: GpaInit,
-    /// Convergence tolerance on consensus drift `‖M_t − M_{t-1}‖_F`,
-    /// absolute. Default `1e-10`.
+    /// Relative convergence tolerance: stop once the consensus drift
+    /// `‖M_t − M_{t-1}‖_F ≤ tol · ‖M_t‖_F`. Default `1e-10`. Relative because
+    /// the drift of a converged fit is round-off of order `eps · ‖M_t‖_F`.
     pub tol: f64,
     /// Maximum iterations before returning with `converged = false`.
     /// Default `100`. Setting `max_iters = 0` is a degenerate case: the
@@ -86,8 +90,9 @@ impl Default for GpaOptions {
 pub struct GpaAlignment {
     /// Final consensus matrix `M` (`M × K`).
     pub consensus: Mat<f64>,
-    /// Per-input aligned matrix `Ã_i` against the final consensus
-    /// (length `N`, each `M × K`). When `procrustes_form` was set, these
+    /// Per-input aligned matrix `Ã_i` (length `N`, each `M × K`), aligned
+    /// against the consensus of the previous iteration; [`Self::consensus`] is
+    /// their weighted mean. The two differ by less than `tol` on convergence. When `procrustes_form` was set, these
     /// are aligned in the unit-Frobenius space, **not** the original
     /// magnitudes. Empty when [`GpaOptions::max_iters`] is `0`.
     pub aligned: Vec<Mat<f64>>,
@@ -96,8 +101,8 @@ pub struct GpaAlignment {
     pub n_iters: usize,
     /// Final consensus drift `‖M_t − M_{t-1}‖_F` at termination.
     pub final_drift: f64,
-    /// `true` if `final_drift < opts.tol`; `false` if `max_iters` was hit
-    /// before reaching tol.
+    /// `true` if `final_drift ≤ opts.tol · ‖consensus‖_F`; `false` if
+    /// `max_iters` was hit before reaching tol.
     pub converged: bool,
 }
 
@@ -110,10 +115,14 @@ pub struct GpaAlignment {
 ///    [`InnerAligner`], producing `Ã_i`,
 /// 2. recompute `M_{t+1}` as the (weighted) mean of `{Ã_i}`,
 ///
-/// until `‖M_{t+1} − M_t‖_F < opts.tol` or `n_iters == opts.max_iters`.
+/// until `‖M_{t+1} − M_t‖_F ≤ opts.tol · ‖M_{t+1}‖_F` or `n_iters == opts.max_iters`.
 ///
 /// Inputs are not finiteness-checked — sanitise upstream or wrap a single
 /// `crate::orthogonal(_, _, true)` call to validate before invoking.
+///
+/// Checked against qc-procrustes `generalized` (Orthogonal inner aligner) in
+/// `tests/gpa_parity.rs`, comparing the consensus up to one global orthogonal
+/// transform.
 ///
 /// # Errors
 /// - [`ProcrustesError::EmptyInput`] when `matrices` is empty or
@@ -121,7 +130,11 @@ pub struct GpaAlignment {
 /// - [`ProcrustesError::DimensionMismatch`] when matrices differ in shape.
 /// - [`ProcrustesError::InvalidOptions`] when weights are invalid (wrong
 ///   length, non-finite, negative, or zero-sum) or `procrustes_form = true`
-///   with any input of F-norm `< f64::EPSILON`.
+///   with an all-zero input.
+/// - [`ProcrustesError::SvdFailed`] when an [`InnerAligner::Orthogonal`] or
+///   [`InnerAligner::RotationOnly`] step meets a non-finite
+///   `matrixᵀ · consensus`: NaN or infinite input, or entries above about
+///   1e154 that overflow the product.
 ///
 /// # Examples
 /// ```
@@ -193,7 +206,7 @@ pub fn generalized(
         let mut storage = Vec::with_capacity(matrices.len());
         for &m in matrices {
             let norm = frobenius(m);
-            if norm < f64::EPSILON {
+            if norm == 0.0 {
                 return Err(ProcrustesError::InvalidOptions(
                     "procrustes_form requires non-zero inputs",
                 ));
@@ -234,14 +247,14 @@ pub fn generalized(
         let aligned: Vec<Mat<f64>> = inputs
             .iter()
             .map(|&m| apply_inner(m, consensus.as_ref(), opts.inner))
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         let aligned_refs: Vec<MatRef<'_, f64>> = aligned.iter().map(Mat::as_ref).collect();
         let new_consensus = weighted_mean(&aligned_refs, opts.weights.as_deref());
         let drift = frobenius_diff(new_consensus.as_ref(), consensus.as_ref());
         consensus = new_consensus;
 
-        if drift < opts.tol {
+        if drift <= opts.tol * frobenius(consensus.as_ref()) {
             return Ok(GpaAlignment {
                 consensus,
                 aligned,
@@ -272,25 +285,22 @@ fn apply_inner(
     matrix: MatRef<'_, f64>,
     reference: MatRef<'_, f64>,
     inner: InnerAligner,
-) -> Mat<f64> {
-    // Inner errors are unreachable here: shape and finiteness validation is
-    // already done upstream in `generalized`. SVD failure NaN-fills (per the
-    // existing inner-aligner contract); NaN propagates to the consensus and
-    // `final_drift`, so we'll spin to `max_iters` and return `converged =
-    // false` with a NaN consensus.
+) -> Result<Mat<f64>, ProcrustesError> {
+    // Shapes are validated upstream in `generalized` and inner calls pass
+    // `check_finite = false`, so the only error that can reach here is
+    // `SvdFailed` from a non-finite or overflowed `matrixᵀ · reference`.
     let (m, k) = (matrix.nrows(), matrix.ncols());
     match inner {
         InnerAligner::Orthogonal => {
-            let aln = crate::orthogonal(matrix, reference, false).expect("validated upstream");
-            matmul_apply(matrix, aln.rotation.as_ref())
+            let aln = crate::orthogonal(matrix, reference, false)?;
+            Ok(matmul_apply(matrix, aln.rotation.as_ref()))
         }
         InnerAligner::RotationOnly => {
-            let aln = crate::rotation_only(matrix, reference, false).expect("validated upstream");
-            matmul_apply(matrix, aln.rotation.as_ref())
+            let aln = crate::rotation_only(matrix, reference, false)?;
+            Ok(matmul_apply(matrix, aln.rotation.as_ref()))
         }
         InnerAligner::SignedPermutation => {
-            let aln =
-                crate::signed_permutation(matrix, reference, false).expect("validated upstream");
+            let aln = crate::signed_permutation(matrix, reference, false)?;
             // Ã[:, k] = signs[k] · matrix[:, assigned[k]]. Done by hand
             // rather than via `matmul_apply` to avoid materialising a dense
             // K×K signed-permutation matrix; cost is O(M·K) vs O(M·K²).
@@ -302,7 +312,7 @@ fn apply_inner(
                     out[(ii, kk)] = s * matrix[(ii, src)];
                 }
             }
-            out
+            Ok(out)
         }
     }
 }

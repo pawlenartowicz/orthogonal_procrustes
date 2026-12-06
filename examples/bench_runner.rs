@@ -1,7 +1,7 @@
 //! Subprocess bench worker — read two column-major `f64` matrices from disk,
 //! run a procrustes op `reps` times, print one JSON line with timing + residual.
 //!
-//! Invoked by `../../benchmarks/bench_procrustes.py`. Not part of the public
+//! Invoked by `../benchmarks/bench_procrustes.py`. Not part of the public
 //! API; it exists so the comparison harness can run procrustes on the same
 //! seeded data as scipy/numpy without re-implementing matrix I/O.
 //!

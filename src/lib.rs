@@ -33,7 +33,7 @@ pub use signed_permutation::{
 
 /// `true` iff every entry of `x` is finite (neither NaN nor ±∞). Walks
 /// column-major; short-circuits on the first non-finite value.
-pub(crate) fn is_all_finite(x: MatRef<'_, f64>) -> bool {
+fn is_all_finite(x: MatRef<'_, f64>) -> bool {
     for j in 0..x.ncols() {
         for i in 0..x.nrows() {
             if !x[(i, j)].is_finite() {
@@ -42,6 +42,32 @@ pub(crate) fn is_all_finite(x: MatRef<'_, f64>) -> bool {
         }
     }
     true
+}
+
+/// Input check shared by the four pairwise aligners: same shape, no zero
+/// dimension, and every entry finite when `check_finite` is `true`.
+pub(crate) fn check_pair(
+    a: MatRef<'_, f64>,
+    reference: MatRef<'_, f64>,
+    check_finite: bool,
+) -> Result<(), ProcrustesError> {
+    let (a_rows, a_cols) = (a.nrows(), a.ncols());
+    let (ref_rows, ref_cols) = (reference.nrows(), reference.ncols());
+    if a_rows != ref_rows || a_cols != ref_cols {
+        return Err(ProcrustesError::DimensionMismatch {
+            a_rows,
+            a_cols,
+            ref_rows,
+            ref_cols,
+        });
+    }
+    if a_rows == 0 || a_cols == 0 {
+        return Err(ProcrustesError::EmptyInput);
+    }
+    if check_finite && (!is_all_finite(a) || !is_all_finite(reference)) {
+        return Err(ProcrustesError::NonFinite);
+    }
+    Ok(())
 }
 
 /// Error variants returned by the alignment functions ([`orthogonal`],
@@ -71,4 +97,10 @@ pub enum ProcrustesError {
     /// `check_finite` was `true` and at least one input value was NaN or infinite.
     #[error("non-finite value in input")]
     NonFinite,
+    /// The SVD of `aᵀ · reference` did not converge. This happens when that
+    /// product is non-finite: NaN or infinite input passed with
+    /// `check_finite = false`, or finite entries large enough (about 1e154)
+    /// that the product overflows.
+    #[error("SVD of aᵀ·reference did not converge (non-finite or overflowed product)")]
+    SvdFailed,
 }

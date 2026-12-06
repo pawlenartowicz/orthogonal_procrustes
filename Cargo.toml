@@ -1,6 +1,6 @@
 [package]
 name = "procrustes"
-version = "0.1.1"
+version = "0.1.2"
 authors = ["Paweł Lenartowicz"]
 edition = "2021"
 rust-version = "1.85"
@@ -9,11 +9,11 @@ description = "Orthogonal Procrustes and signed-permutation alignment via faer"
 keywords = ["procrustes", "alignment", "linear-algebra", "shape-analysis", "faer"]
 categories = ["science", "algorithms", "mathematics"]
 readme = "README.md"
-exclude = ["PUBLICATION_SPEC.md"]
+exclude = ["PUBLICATION_SPEC.md", "benchmarks/"]
 repository = "https://github.com/pawlenartowicz/procrustes"
 
 [dependencies]
-faer = "0.24"
+faer = { version = "0.24", default-features = false, features = ["std"] }
 thiserror = "1"
 
 [dev-dependencies]

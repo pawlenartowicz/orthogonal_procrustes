@@ -1,14 +1,27 @@
 //! Continuous orthogonal Procrustes alignment via Schönemann SVD.
+//!
+//! References:
+//! - Schönemann, P. H. (1966). A generalized solution of the orthogonal
+//!   Procrustes problem. *Psychometrika*, 31, 1–10.
+//! - Umeyama, S. (1991). Least-squares estimation of transformation parameters
+//!   between two point patterns. *IEEE Trans. PAMI*, 13(4), 376–380.
 
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::lu::partial_pivoting::factor::{lu_in_place, lu_in_place_scratch};
 use faer::linalg::matmul::matmul;
-use faer::{Accum, Mat, MatRef, Par};
+use faer::linalg::svd::{self, ComputeSvdVectors};
+use faer::{Accum, Mat, MatRef, Par, Spec};
 
-use crate::{is_all_finite, ProcrustesError};
+use crate::{check_pair, ProcrustesError};
 
 /// Solve `min_R ‖a · R − reference‖_F` over orthogonal `K×K` `R`.
 ///
 /// Closed-form Schönemann SVD: with `M = aᵀ · reference = U Σ Vᵀ`,
 /// the optimum is `R = U · Vᵀ`.
+///
+/// Checked against `scipy.linalg.orthogonal_procrustes` in
+/// `tests/scipy_parity.rs`.
 ///
 /// # Errors
 /// - [`ProcrustesError::DimensionMismatch`] if `a` and `reference` differ
@@ -16,6 +29,9 @@ use crate::{is_all_finite, ProcrustesError};
 /// - [`ProcrustesError::EmptyInput`] if either dimension is zero.
 /// - [`ProcrustesError::NonFinite`] if `check_finite` is `true` and any
 ///   input value is NaN or infinite.
+/// - [`ProcrustesError::SvdFailed`] if `aᵀ · reference` is non-finite: NaN or
+///   infinite input with `check_finite = false`, or finite entries above
+///   about 1e154 that overflow the product (even with `check_finite = true`).
 ///
 /// # Examples
 /// ```
@@ -26,79 +42,12 @@ use crate::{is_all_finite, ProcrustesError};
 /// // a equals reference, so the rotation is the identity and scale = sum(svd(I₂)) = 2.
 /// assert!((alignment.scale - 2.0).abs() < 1e-10);
 /// ```
-#[allow(clippy::many_single_char_names)]
 pub fn orthogonal(
     a: MatRef<'_, f64>,
     reference: MatRef<'_, f64>,
     check_finite: bool,
 ) -> Result<OrthogonalAlignment, ProcrustesError> {
-    let (a_rows, a_cols) = (a.nrows(), a.ncols());
-    let (ref_rows, ref_cols) = (reference.nrows(), reference.ncols());
-
-    if a_rows != ref_rows || a_cols != ref_cols {
-        return Err(ProcrustesError::DimensionMismatch {
-            a_rows,
-            a_cols,
-            ref_rows,
-            ref_cols,
-        });
-    }
-    if a_rows == 0 || a_cols == 0 {
-        return Err(ProcrustesError::EmptyInput);
-    }
-    if check_finite && (!is_all_finite(a) || !is_all_finite(reference)) {
-        return Err(ProcrustesError::NonFinite);
-    }
-
-    let k = a_cols;
-
-    // M_buf = aᵀ · reference  (K × K)
-    let mut m_buf = Mat::<f64>::zeros(k, k);
-    matmul(
-        m_buf.as_mut(),
-        Accum::Replace,
-        a.transpose(),
-        reference,
-        1.0,
-        Par::Seq,
-    );
-
-    // SVD: M_buf = U · diag(s) · Vᵀ. With finite inputs validated upstream the
-    // SVD always converges; the only path to failure here is `check_finite =
-    // false` plus NaN/inf inputs, where the spec contract is "result is
-    // undefined — just don't panic". On SVD failure we therefore return a
-    // NaN-filled rotation rather than panicking.
-    let Ok(svd) = m_buf.as_ref().svd() else {
-        return Ok(OrthogonalAlignment {
-            rotation: Mat::<f64>::from_fn(k, k, |_, _| f64::NAN),
-            scale: f64::NAN,
-        });
-    };
-    let u = svd.U();
-    let v = svd.V();
-
-    // R = U · Vᵀ  (K × K orthogonal).
-    let mut rotation = Mat::<f64>::zeros(k, k);
-    matmul(
-        rotation.as_mut(),
-        Accum::Replace,
-        u,
-        v.transpose(),
-        1.0,
-        Par::Seq,
-    );
-
-    // scale = nuclear norm ‖M_buf‖_* = sum of singular values
-    //       = trace(M_buf · Rᵀ) = sum_{i,j} M_buf[i,j] · R[i,j]   (O(K²)).
-    // Column-major outer loop matches faer's storage layout.
-    let mut scale = 0.0;
-    for j in 0..k {
-        for i in 0..k {
-            scale += m_buf[(i, j)] * rotation[(i, j)];
-        }
-    }
-
-    Ok(OrthogonalAlignment { rotation, scale })
+    solve(a, reference, check_finite, false)
 }
 
 /// Orthogonal Procrustes restricted to proper rotations (`det(R) = +1`,
@@ -117,16 +66,20 @@ pub fn orthogonal(
 /// identity regardless of input — even when a sign flip would minimize the
 /// residual.
 ///
-/// `scale` in the returned [`OrthogonalAlignment`] is recomputed against
-/// the (possibly flipped) `R`, so [`OrthogonalAlignment::residual_frobenius`]
-/// remains valid downstream.
+/// `scale` in the returned [`OrthogonalAlignment`] is computed against the
+/// returned (possibly flipped) `R`; see [`OrthogonalAlignment::scale`].
+///
+/// Checked against `scipy.spatial.transform.Rotation.align_vectors` at
+/// `K = 3`, including a case whose unconstrained optimum is a reflection, in
+/// `tests/scipy_parity.rs`.
 ///
 /// # Errors
 /// Same as [`orthogonal`]:
 /// [`ProcrustesError::DimensionMismatch`] on shape mismatch,
 /// [`ProcrustesError::EmptyInput`] if either dimension is zero,
 /// [`ProcrustesError::NonFinite`] if `check_finite` is `true` and any input
-/// value is NaN or infinite.
+/// value is NaN or infinite,
+/// [`ProcrustesError::SvdFailed`] if `aᵀ · reference` is non-finite.
 ///
 /// # Examples
 /// ```
@@ -137,31 +90,25 @@ pub fn orthogonal(
 /// // Identity is a proper rotation; residual is zero.
 /// assert!(aln.residual_frobenius(a.as_ref(), a.as_ref()) < 1e-10);
 /// ```
-#[allow(clippy::many_single_char_names)]
 pub fn rotation_only(
     a: MatRef<'_, f64>,
     reference: MatRef<'_, f64>,
     check_finite: bool,
 ) -> Result<OrthogonalAlignment, ProcrustesError> {
-    let (a_rows, a_cols) = (a.nrows(), a.ncols());
-    let (ref_rows, ref_cols) = (reference.nrows(), reference.ncols());
+    solve(a, reference, check_finite, true)
+}
 
-    if a_rows != ref_rows || a_cols != ref_cols {
-        return Err(ProcrustesError::DimensionMismatch {
-            a_rows,
-            a_cols,
-            ref_rows,
-            ref_cols,
-        });
-    }
-    if a_rows == 0 || a_cols == 0 {
-        return Err(ProcrustesError::EmptyInput);
-    }
-    if check_finite && (!is_all_finite(a) || !is_all_finite(reference)) {
-        return Err(ProcrustesError::NonFinite);
-    }
-
-    let k = a_cols;
+/// Shared body of [`orthogonal`] (`proper = false`) and [`rotation_only`]
+/// (`proper = true`).
+#[allow(clippy::many_single_char_names)]
+fn solve(
+    a: MatRef<'_, f64>,
+    reference: MatRef<'_, f64>,
+    check_finite: bool,
+    proper: bool,
+) -> Result<OrthogonalAlignment, ProcrustesError> {
+    check_pair(a, reference, check_finite)?;
+    let k = a.ncols();
 
     // M = aᵀ · reference  (K × K)
     let mut m_buf = Mat::<f64>::zeros(k, k);
@@ -174,51 +121,64 @@ pub fn rotation_only(
         Par::Seq,
     );
 
-    // SVD: M = U · diag(s) · Vᵀ. As in `orthogonal`, fall back to a NaN
-    // result on SVD failure rather than panicking.
-    let Ok(svd) = m_buf.as_ref().svd() else {
-        return Ok(OrthogonalAlignment {
-            rotation: Mat::<f64>::from_fn(k, k, |_, _| f64::NAN),
-            scale: f64::NAN,
-        });
-    };
-    let u = svd.U();
-    let v = svd.V();
+    // SVD: M = U · diag(s) · Vᵀ, serial like every other faer call here (the
+    // `.svd()` convenience uses faer's global parallelism). faer reports
+    // non-finite M as `NoConvergence`; see `ProcrustesError::SvdFailed`.
+    let mut u = Mat::<f64>::zeros(k, k);
+    let mut v = Mat::<f64>::zeros(k, k);
+    let mut s = Diag::<f64>::zeros(k);
+    svd::svd(
+        m_buf.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        Some(v.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut MemBuffer::new(svd::svd_scratch::<f64>(
+            k,
+            k,
+            ComputeSvdVectors::Full,
+            ComputeSvdVectors::Full,
+            Par::Seq,
+            Spec::default(),
+        ))),
+        Spec::default(),
+    )
+    .map_err(|_| ProcrustesError::SvdFailed)?;
 
-    // Initial R = U · Vᵀ  (orthogonal, may be reflection or rotation).
+    // R = U · Vᵀ  (K × K orthogonal; may be a reflection).
     let mut rotation = Mat::<f64>::zeros(k, k);
     matmul(
         rotation.as_mut(),
         Accum::Replace,
-        u,
+        u.as_ref(),
         v.transpose(),
         1.0,
         Par::Seq,
     );
 
-    // Detect reflection via sign of det(R). For an orthogonal R, det = ±1;
-    // partial-pivoting LU (faer's `MatRef::determinant`) is ample.
-    let det = rotation.as_ref().determinant();
-    if det < 0.0 {
-        // Flip sign of the last column of U, then recompute R = U' · Vᵀ.
-        // Materialise U into an owned Mat so we can mutate the column.
-        let last = k - 1;
-        let u_flipped =
-            Mat::<f64>::from_fn(k, k, |i, j| if j == last { -u[(i, j)] } else { u[(i, j)] });
-        matmul(
-            rotation.as_mut(),
-            Accum::Replace,
-            u_flipped.as_ref(),
-            v.transpose(),
-            1.0,
-            Par::Seq,
-        );
+    if proper {
+        // Umeyama (1991): when det(U · Vᵀ) = −1, the best R ∈ SO(K) negates
+        // the singular pair with the smallest singular value, i.e. the last
+        // column of U (faer sorts singular values in nonincreasing order).
+        // For an orthogonal R, det = ±1, so partial-pivoting LU is ample.
+        if det_is_negative(rotation.as_ref()) {
+            let last = k - 1;
+            let u_flipped =
+                Mat::<f64>::from_fn(k, k, |i, j| if j == last { -u[(i, j)] } else { u[(i, j)] });
+            matmul(
+                rotation.as_mut(),
+                Accum::Replace,
+                u_flipped.as_ref(),
+                v.transpose(),
+                1.0,
+                Par::Seq,
+            );
+        }
     }
 
-    // Recompute scale = trace(M · Rᵀ) = Σ_{i,j} M[i,j] · R[i,j] on the
-    // possibly-flipped R. The cached identity ‖a·R − ref‖² = ‖a‖² + ‖ref‖² − 2·scale
-    // holds for *any* orthogonal R, so OrthogonalAlignment::residual_frobenius
-    // remains valid. Column-major outer loop matches faer's storage layout.
+    // scale = Σ_{i,j} M[i,j] · R[i,j] = trace(Mᵀ · R). For the unflipped
+    // R = U · Vᵀ this is the nuclear norm ‖M‖_* = Σ s. Column-major outer
+    // loop matches faer's storage layout.
     let mut scale = 0.0;
     for j in 0..k {
         for i in 0..k {
@@ -229,41 +189,73 @@ pub fn rotation_only(
     Ok(OrthogonalAlignment { rotation, scale })
 }
 
-/// Result of [`orthogonal`].
+/// `det(r) < 0` for square `r`, via partial-pivoting LU run serially: the
+/// body of faer's `MatRef::determinant` with `Par::Seq` in place of the
+/// global parallelism.
+fn det_is_negative(r: MatRef<'_, f64>) -> bool {
+    let k = r.nrows();
+    let mut lu = r.to_owned();
+    let mut perm = vec![0_usize; k];
+    let mut perm_inv = vec![0_usize; k];
+    let (info, _) = lu_in_place(
+        lu.as_mut(),
+        &mut perm,
+        &mut perm_inv,
+        Par::Seq,
+        MemStack::new(&mut MemBuffer::new(lu_in_place_scratch::<usize, f64>(
+            k,
+            k,
+            Par::Seq,
+            Spec::default(),
+        ))),
+        Spec::default(),
+    );
+    let mut det = 1.0;
+    for i in 0..k {
+        det *= lu[(i, i)];
+    }
+    if info.transposition_count % 2 == 1 {
+        det = -det;
+    }
+    det < 0.0
+}
+
+/// Result of [`orthogonal`] and [`rotation_only`].
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct OrthogonalAlignment {
     /// `K×K` orthogonal rotation `R` such that `a · R ≈ reference`.
     pub rotation: Mat<f64>,
-    /// Nuclear norm `‖aᵀ · reference‖_*` — sum of singular values.
-    /// Returned for parity with `SciPy`'s `orthogonal_procrustes`. Free
+    /// `Σ_ij M_ij · R_ij` with `M = aᵀ · reference`. For [`orthogonal`] this is
+    /// the nuclear norm `‖M‖_*` (the sum of singular values), matching `SciPy`'s
+    /// `orthogonal_procrustes` scale. For [`rotation_only`] after a reflection
+    /// flip it is the sum of singular values minus twice the smallest. Free
     /// byproduct of the SVD path. Use [`Self::residual_frobenius`] for the
-    /// Frobenius distance, which costs `O(M·K)` per matrix and is therefore
-    /// not eager.
+    /// Frobenius distance, which costs `O(M·K²)` and is therefore not eager.
     pub scale: f64,
 }
 
 impl OrthogonalAlignment {
     /// Compute `‖a · rotation − reference‖_F` for the same `(a, reference)`
-    /// passed to [`orthogonal`]. Costs `O(M·K)` per matrix.
+    /// passed to the call that produced this result. Costs `O(M·K²)`. NaN in the inputs gives NaN.
     #[must_use]
     pub fn residual_frobenius(&self, a: MatRef<'_, f64>, reference: MatRef<'_, f64>) -> f64 {
-        // ‖aR − ref‖² = ‖a‖² + ‖ref‖² − 2·scale.
-        let a_sq = frobenius_sq(a);
-        let r_sq = frobenius_sq(reference);
-        (a_sq + r_sq - 2.0 * self.scale).max(0.0).sqrt()
-    }
-}
-
-fn frobenius_sq(x: MatRef<'_, f64>) -> f64 {
-    let mut s = 0.0;
-    for j in 0..x.ncols() {
-        for i in 0..x.nrows() {
-            let v = x[(i, j)];
-            s += v * v;
+        // Summed directly: the shortcut ‖a‖² + ‖ref‖² − 2·scale cancels to a
+        // sqrt(eps)·‖a‖ floor, so a near-exact fit would read as noise or 0.
+        let r = self.rotation.as_ref();
+        let mut s = 0.0;
+        for j in 0..a.ncols() {
+            for i in 0..a.nrows() {
+                let mut ar = 0.0;
+                for k in 0..a.ncols() {
+                    ar += a[(i, k)] * r[(k, j)];
+                }
+                let d = ar - reference[(i, j)];
+                s += d * d;
+            }
         }
+        s.sqrt()
     }
-    s
 }
 
 #[cfg(test)]
@@ -453,11 +445,27 @@ mod tests {
     }
 
     #[test]
-    fn nan_with_check_finite_false_does_not_panic() {
-        let mut a = Mat::<f64>::zeros(3, 2);
+    fn nan_with_check_finite_false_returns_svd_failed() {
+        let mut a = Mat::<f64>::from_fn(3, 2, |i, j| if i == j { 1.0 } else { 0.0 });
         a[(1, 1)] = f64::NAN;
-        let reference = Mat::<f64>::zeros(3, 2);
-        // Result is undefined (NaNs propagate); we only assert no panic.
-        let _ = orthogonal(a.as_ref(), reference.as_ref(), false);
+        let reference = Mat::<f64>::from_fn(3, 2, |i, j| if i == j { 1.0 } else { 0.0 });
+        assert!(matches!(
+            orthogonal(a.as_ref(), reference.as_ref(), false),
+            Err(ProcrustesError::SvdFailed)
+        ));
+    }
+
+    #[test]
+    fn overflow_with_check_finite_true_returns_svd_failed() {
+        // Finite entries of 1e200: aᵀ · reference overflows to inf.
+        let a = Mat::<f64>::from_fn(3, 2, |i, j| if i == j { 1e200 } else { 0.0 });
+        assert!(matches!(
+            orthogonal(a.as_ref(), a.as_ref(), true),
+            Err(ProcrustesError::SvdFailed)
+        ));
+        assert!(matches!(
+            rotation_only(a.as_ref(), a.as_ref(), true),
+            Err(ProcrustesError::SvdFailed)
+        ));
     }
 }
